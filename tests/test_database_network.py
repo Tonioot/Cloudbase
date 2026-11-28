@@ -35,7 +35,7 @@ class _Container:
         ports = {"5432/tcp": [{"HostIp": binding[0], "HostPort": str(binding[1])}]} if binding else {}
         self.attrs = {"HostConfig": {"PortBindings": ports}, "State": {"Status": state}}
         self.id, self.removed, self.started = "c1", False, False
-        self.labels = {"cloudbase.engine": "postgres", "cloudbase.setup": "roles-1"}     # made with the current setup
+        self.labels = {"cloudbase.engine": "postgres", "cloudbase.setup": "roles-2"}     # made with the current setup
 
     def remove(self, force=False, v=False):
         self.removed = True

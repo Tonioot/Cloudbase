@@ -39,6 +39,23 @@ def test_the_server_starts_through_the_roles_script_with_its_tuning():
     assert '-U "$CB_APP_USER"' in engines.PG_ROLES_SCRIPT and "SUPERUSER LOGIN" in engines.PG_ROLES_SCRIPT
 
 
+def test_the_old_superuser_is_renamed_not_demoted():
+    # PostgreSQL refuses to take SUPERUSER from the role initdb made, so a database from before gets a new app role
+    from dbs import engines
+    sql = engines.PG_ROLES_SQL
+    assert f"RENAME TO {engines.PG_BOOTSTRAP}" in sql and sql.index("RENAME TO") < sql.index("NOSUPERUSER")
+    assert engines.get_engine("postgres").container_env(CREDS)["CB_OWNERS_SQL"] == engines.PG_OWNERS_SQL
+    assert engines.PG_BOOTSTRAP.replace("_", "-") in engines.RESERVED_NAMES
+
+
+def test_giving_up_does_not_take_the_server_down_and_passwords_stay_out_of_its_log():
+    from dbs import engines
+    script = engines.PG_ROLES_SCRIPT
+    assert "exit 0\n) &" in script
+    assert engines.PG_ROLES_SQL.startswith("SET log_min_error_statement = panic;")
+    assert script.index("log_min_error_statement") < script.index("CREATE ROLE")
+
+
 def test_it_only_counts_as_running_once_the_roles_are_set():
     from dbs import engines
     assert engines.get_engine("postgres").healthcheck.endswith(f"test -f {engines.PG_ROLES_DONE}")
@@ -71,7 +88,8 @@ class _Container:
 def test_a_container_from_before_the_roles_is_replaced_once():
     from dbs import lifecycle
     assert lifecycle._outdated(_Container({"cloudbase.engine": "postgres"}))
-    assert not lifecycle._outdated(_Container({"cloudbase.engine": "postgres", "cloudbase.setup": "roles-1"}))
+    assert lifecycle._outdated(_Container({"cloudbase.engine": "postgres", "cloudbase.setup": "roles-1"}))   # got stuck
+    assert not lifecycle._outdated(_Container({"cloudbase.engine": "postgres", "cloudbase.setup": "roles-2"}))
     assert not lifecycle._outdated(_Container({"cloudbase.engine": "mysql"}))      # nothing changed for the others
 
 
