@@ -373,6 +373,35 @@ def check_allowed(items) -> list[tuple[str, int]]:
     return sorted(set(found))
 
 
+def _fill_egress(chain: str, bridge: str, rules: list[list[str]]) -> None:
+    """An egress chain, in the mangle table: Docker has no rules there. In the filter table it accepts what its own
+    networks send, and at boot it puts that above whatever was there before it, so a restriction below it is never
+    reached. RETURN lets a packet go on to the filter table; DROP ends it."""
+    mangle = ["iptables", "-w", "5", "-t", "mangle"]
+    try:
+        run([*mangle, "-N", chain])
+    except HelperError:
+        pass                                                      # it exists
+    run([*mangle, "-F", chain])
+    for rule in rules:
+        run([*mangle, "-A", chain, *rule])
+    jump = ["FORWARD", "-i", bridge, "-j", chain]
+    try:
+        run([*mangle, "-C", *jump])
+    except HelperError:
+        run([*mangle, "-I", *jump])
+
+
+def _forget_filter_egress() -> None:
+    """What an earlier version put in the filter table, once the rules above are in place."""
+    for bridge, chain in ((EGRESS_BRIDGE, EGRESS_CHAIN), (CLOSED_BRIDGE, CLOSED_CHAIN)):
+        for args in (["-D", "FORWARD", "-i", bridge, "-j", chain], ["-F", chain], ["-X", chain]):
+            try:
+                run(["iptables", "-w", "5", *args])
+            except HelperError:
+                pass                                              # nothing of it left
+
+
 def apply_egress(allowed: list[tuple[str, int]]) -> None:
     """Containers on the apps network with internet-only access can connect to the internet, to DNS, to what is listed
     (the apps and databases they are connected to on other nodes) and to nothing else that is private: not the home
@@ -381,20 +410,19 @@ def apply_egress(allowed: list[tuple[str, int]]) -> None:
     private = list(PRIVATE_NETWORKS)
     if state.get("address"):
         private.append(str(ipaddress.ip_interface(check_interface(state["address"])).network))
-    rules = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
-             ["-p", "udp", "--dport", "53", "-j", "ACCEPT"],
-             ["-p", "tcp", "--dport", "53", "-j", "ACCEPT"]]
-    rules += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"] for ip, port in allowed]
+    rules = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"],
+             ["-p", "udp", "--dport", "53", "-j", "RETURN"],
+             ["-p", "tcp", "--dport", "53", "-j", "RETURN"]]
+    rules += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "RETURN"] for ip, port in allowed]
     rules += [["-d", network, "-j", "DROP"] for network in private]
-    _fill_chain(EGRESS_CHAIN, rules)
-    _ensure_jump("FORWARD", EGRESS_BRIDGE, EGRESS_CHAIN)
+    _fill_egress(EGRESS_CHAIN, EGRESS_BRIDGE, rules)
     # Apps without outgoing connections: answers to what came in, the listed destinations, and nothing else (not even
     # DNS: names of the apps they are connected to are resolved by Docker itself, inside the container)
-    closed = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]]
-    closed += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"] for ip, port in allowed]
+    closed = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]]
+    closed += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "RETURN"] for ip, port in allowed]
     closed += [["-j", "DROP"]]
-    _fill_chain(CLOSED_CHAIN, closed)
-    _ensure_jump("FORWARD", CLOSED_BRIDGE, CLOSED_CHAIN)
+    _fill_egress(CLOSED_CHAIN, CLOSED_BRIDGE, closed)
+    _forget_filter_egress()
 
 
 def load_egress() -> list[tuple[str, int]]:
