@@ -67,7 +67,8 @@ _DEFAULTS = {
         "default_memory_limit_mb": 512,
         "pids_limit": 512,               # processes per container: a fork bomb stops there
         "runtime": "",                   # e.g. "runsc" (gVisor, scripts/setup-gvisor.sh); "" = Docker's own
-        "sandbox_databases": False,      # the runtime for databases too (slower; their users can't run programs anyway)
+        "sandbox_databases": False,      # the runtime for databases whose users are no administrator too (slower)
+        "require_disk_limit": True,      # nothing starts on a server that cannot limit what a container writes
         "build_timeout_seconds": 1800,
         # What a container may write of its own (a ceiling, nothing is reserved). Only where Docker's folder is on XFS
         # with project quotas, as install.sh sets up a new node (containers/disk_area.py). 0 = off

@@ -87,6 +87,18 @@ if app 'mknod /tmp/x c 1 1'; then fail "can create device files (MKNOD)"; else p
 if app 'chroot / true'; then fail "can chroot (SYS_CHROOT)"; else pass "cannot chroot"; fi
 [[ ${#RUNTIME[@]} -gt 0 ]] && pass "gVisor (runsc) sandbox is used" || echo "  note: gVisor is not installed here (scripts/setup-gvisor.sh)"
 
+echo "A database"
+DB_NET="${PREFIX}-db"
+docker network create -o com.docker.network.bridge.name="cbdb$((90000 + $$ % 9999))" "$DB_NET" >/dev/null
+check_database() {   # check_database <host> <port> <what>
+  if docker run --rm --network "$DB_NET" "$IMAGE" nc -z -w 3 "$1" "$2" >/dev/null 2>&1; then fail "a database can reach $3 ($1:$2)"
+  else pass "a database cannot reach $3"; fi
+}
+check_database 169.254.169.254 80 "the cloud metadata address"
+check_database "$HUB_IP" 7823 "the primary over the node network"
+check_database "$HUB_IP" 22 "SSH on the primary over the node network"
+docker network rm "$DB_NET" >/dev/null 2>&1
+
 echo "A build"
 BUILDER="moby/buildkit:v0.25.1"          # what Cloudbase builds with in tenant mode (backend/containers/sandbox_build.py)
 run_build() {   # run_build <directory with a Dockerfile>: build it the way Cloudbase does

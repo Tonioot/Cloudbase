@@ -67,7 +67,7 @@ class Engine:
 PG_ADMIN = "cloudbase_admin"
 PG_BOOTSTRAP = "cloudbase_bootstrap"
 PG_ROLES_DONE = "/tmp/cloudbase-roles-ok"
-SETUP_VERSION = {"postgres": "roles-2"}      # a container made before (label cloudbase.setup) is replaced once
+SETUP_VERSION = {"postgres": "roles-2", "redis": "sandbox-1", "valkey": "sandbox-1", "mongodb": "sandbox-1"}      # a container made before (label cloudbase.setup) is replaced once
 
 # The first line keeps a statement that fails out of the server log: these carry passwords.
 PG_ROLES_SQL = r"""SET log_min_error_statement = panic;

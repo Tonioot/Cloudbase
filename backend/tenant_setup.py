@@ -139,7 +139,7 @@ def ask_settings(current: dict) -> dict:
 
 def write(settings: dict) -> None:
     keys = ("enabled", "default_cpu_limit", "default_memory_limit_mb", "pids_limit", "runtime", "sandbox_databases",
-            "build_timeout_seconds", "container_disk_mb")
+            "build_timeout_seconds", "container_disk_mb", "require_disk_limit")
     _cfg.save_config_sections({"tenant": {k: settings[k] for k in keys}})
 
 

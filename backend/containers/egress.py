@@ -72,6 +72,14 @@ def _push() -> None:
     log.info("[egress] %d destination(s) open for apps that may not reach everything", len(allowed))
 
 
+def ensure() -> None:
+    """The rules for what apps may connect to are in place (containers/firewall.py): set them again."""
+    global _applied
+    with _lock:
+        _applied = None
+        _push()
+
+
 def apply(entries: dict[int, dict]) -> None:
     """Blocking: call from a thread. Nothing is sent when the list is what was sent last."""
     global _instances

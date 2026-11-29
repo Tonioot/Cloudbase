@@ -51,7 +51,7 @@ def test_the_container_gets_no_risky_capabilities_and_a_process_limit(tenant_on)
     from core import tenant
     from containers import hardening
     kwargs = {"security_opt": ["no-new-privileges:true"]}
-    hardening.apply(kwargs, tenant.hardening())
+    hardening.apply(kwargs, {**tenant.hardening(), "require_disk_limit": False})      # this machine can't (test_server_safety.py)
     assert kwargs["cap_drop"] == ["ALL"] and kwargs["cap_add"] == tenant.CAPABILITIES
     assert kwargs["pids_limit"] == 512 and kwargs["ulimits"][0]["Name"] == "nofile"
     assert kwargs["security_opt"] == ["no-new-privileges:true"]
@@ -304,7 +304,7 @@ def test_the_wizard_asks_and_writes_what_was_chosen(wizard):
     assert rc == 0
     assert written == {"enabled": True, "default_cpu_limit": 0.5, "default_memory_limit_mb": 256, "pids_limit": 300,
                        "runtime": "runsc", "sandbox_databases": False, "build_timeout_seconds": 600,
-                       "container_disk_mb": 1024}
+                       "container_disk_mb": 1024, "require_disk_limit": True}
 
 
 def test_the_wizard_asks_again_for_a_wrong_number_and_can_be_cancelled(wizard):

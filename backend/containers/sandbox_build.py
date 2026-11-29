@@ -24,7 +24,9 @@ import tempfile
 import threading
 from collections import deque
 
-from containers import sandbox_dns
+import psutil
+
+from containers import disk_area, sandbox_dns
 from containers.buildkit import _BUILD_SECRET_ID, PROTECTED_ENV
 
 log = logging.getLogger("cloudbase.docker")
@@ -33,6 +35,9 @@ BUILDER_IMAGE = "moby/buildkit:v0.25.1"
 SANDBOX_RUNTIME = "runsc"
 OVERHEAD_MB = 384            # the builder itself, on top of what the build may use
 CACHE_KEEP_MB = 4096         # what an app's build cache may keep
+DISK_MAX_MB = 12 * 1024      # a build that takes more disk than this is stopped
+DISK_RESERVE_MB = 2 * 1024   # and every build is when less than this is left
+DISK_CHECK_SECONDS = 2
 MAX_METADATA = 16 * 1024 * 1024
 
 _BLOB = re.compile(r"blobs/sha256/([0-9a-f]{64})")
@@ -58,6 +63,54 @@ exec buildctl-daemonless.sh "$@"
 
 class UnsafeArchive(RuntimeError):
     pass
+
+
+class DiskFull(RuntimeError):
+    pass
+
+
+def _free_mb(paths) -> dict:
+    """Free space of the file systems these paths are on."""
+    found = {}
+    for path in paths:
+        try:
+            usage = psutil.disk_usage(path)
+            found[usage.total] = usage.free // (1024 * 1024)      # by size: two paths on one disk count once
+        except OSError:
+            pass
+    return found
+
+
+class DiskGuard:
+    """Stops a build that fills the disk: what it writes (its cache volume, its result) has no limit of its own."""
+
+    def __init__(self, paths, stop):
+        self.paths, self.stop, self.why = paths, stop, None
+        self.start = _free_mb(paths)
+        self._done = threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+
+    def check(self) -> None:
+        now = _free_mb(self.paths)
+        used = sum(max(0, self.start[k] - free) for k, free in now.items() if k in self.start)
+        if any(free < DISK_RESERVE_MB and free < self.start.get(k, free) for k, free in now.items()):
+            self.why = "The disk of the server is almost full, so the build was stopped"
+        elif used > DISK_MAX_MB:
+            self.why = f"The build used more than {DISK_MAX_MB // 1024} GB of disk space and was stopped"
+
+    def _watch(self) -> None:
+        while not self._done.wait(DISK_CHECK_SECONDS):
+            self.check()
+            if self.why:
+                self.stop()
+                return
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._done.set()
 
 
 def cache_volume(app_id: int) -> str:
@@ -232,19 +285,29 @@ def build(app_id: int, app_dir: str, image: str, push_line_fn, buildargs=None, l
             timer.daemon = True
             timer.start()
         tail: deque = deque(maxlen=60)
+
+        def stop_now():
+            _stop(app_id)
+            proc.kill()
+        guard = DiskGuard([disk_area.ROOT, work], stop_now)
         try:
-            for raw in proc.stdout:
-                line = raw.rstrip()
-                if line:
-                    tail.append(line)
-                    push_line_fn(app_id, f"[Docker build] {line}")
-            proc.wait()
+            with guard:
+                for raw in proc.stdout:
+                    line = raw.rstrip()
+                    if line:
+                        tail.append(line)
+                        push_line_fn(app_id, f"[Docker build] {line}")
+                proc.wait()
         finally:
             if timer:
                 timer.cancel()
             if proc.poll() is None:
                 _stop(app_id)
                 proc.kill()
+        if guard.why:
+            _stop(app_id)
+            subprocess.run(["docker", "volume", "rm", "-f", cache_volume(app_id)], capture_output=True)   # what filled it
+            raise DiskFull(guard.why)
         if proc.returncode != 0 or timed_out.is_set():
             return proc.returncode or 1, list(tail), timed_out.is_set()
         archive, checked = os.path.join(out_dir, "image.tar"), os.path.join(work, "checked.tar")

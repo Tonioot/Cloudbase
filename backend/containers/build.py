@@ -6,7 +6,7 @@ import subprocess
 import threading
 from collections import deque
 from dbs import lifecycle as dbs_lifecycle, proxy as db_proxy
-from containers import hardening as containers_hardening, sandbox_build
+from containers import firewall, hardening as containers_hardening, sandbox_build
 from containers.buildkit import _BUILD_SECRET_ID, PROTECTED_ENV, buildkit_available, resource_limit_args, resource_limits_supported
 from containers.cleanup import _cleanup_before_build
 from containers.client import _get_client
@@ -215,6 +215,7 @@ def _build_in_sandbox(
     buildargs=None, labels=None, secret_env=None, timeout_seconds=None, limits=None, runtime="",
 ) -> None:
     containers_hardening.check_runtime(runtime)       # never without it: the build fails instead
+    firewall.ensure()
     secret_path = None
     try:
         if secret_env:
