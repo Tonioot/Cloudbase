@@ -44,14 +44,15 @@ MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd
 # values are on no command line of this machine; labels likewise.
 SCRIPT = r"""
 set -eu
+# A cache that grew too big starts again (pruning it piece by piece also threw away what the next build needs)
+if [ "$(du -sm /var/lib/buildkit 2>/dev/null | cut -f1)" -gt KEEP_MB ]; then rm -rf /var/lib/buildkit/* || true; fi
 set -- build --progress=plain --frontend dockerfile.v0 --local context=/cb/context --local dockerfile=/cb/context \
-    --output type=oci,dest=/cb/out/image.tar
+    --output type=oci,dest=/cb/out/image.tar,compression=uncompressed
 for name in ${CB_ARGS:-}; do eval "value=\${$name}"; set -- "$@" --opt "build-arg:$name=$value"; done
 i=0
 while [ "$i" -lt "${CB_LABELS:-0}" ]; do eval "value=\$CB_LABEL_$i"; set -- "$@" --opt "label:$value"; i=$((i + 1)); done
 if [ -f /cb/secret/env ]; then set -- "$@" --secret id=SECRET_ID,src=/cb/secret/env; fi
-buildctl-daemonless.sh "$@"
-buildctl-daemonless.sh prune --keep-storage KEEP_MB >/dev/null 2>&1 || true
+exec buildctl-daemonless.sh "$@"
 """.replace("SECRET_ID", _BUILD_SECRET_ID).replace("KEEP_MB", str(CACHE_KEEP_MB))
 
 
