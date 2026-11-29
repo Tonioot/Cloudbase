@@ -86,6 +86,7 @@ GET     /api/system/log-sources
 GET     /api/system/logs
 GET     /api/system/nginx-config
 GET     /api/system/settings
+GET     /api/system/tenant
 GET     /api/tokens
 GET     /api/traffic
 GET     /api/transfer/export/{job_id}
