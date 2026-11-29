@@ -88,11 +88,30 @@ if app 'chroot / true'; then fail "can chroot (SYS_CHROOT)"; else pass "cannot c
 [[ ${#RUNTIME[@]} -gt 0 ]] && pass "gVisor (runsc) sandbox is used" || echo "  note: gVisor is not installed here (scripts/setup-gvisor.sh)"
 
 echo "A build"
+BUILDER="moby/buildkit:v0.25.1"          # what Cloudbase builds with in tenant mode (backend/containers/sandbox_build.py)
+run_build() {   # run_build <directory with a Dockerfile>: build it the way Cloudbase does
+  if [[ ${#RUNTIME[@]} -gt 0 ]]; then
+    docker run --rm --runtime runsc --network bridge --cap-add ALL --security-opt seccomp=unconfined \
+      --security-opt apparmor=unconfined --security-opt systempaths=unconfined "${RESOLV[@]}" \
+      -v "$1:/cb/context:ro" -e BUILDKITD_FLAGS=--oci-worker-net=host --entrypoint buildctl-daemonless.sh "$BUILDER" \
+      build --progress=plain --no-cache --frontend dockerfile.v0 --local context=/cb/context --local dockerfile=/cb/context 2>&1
+  else
+    docker build --no-cache --progress=plain -t "${PREFIX}-build" "$1" 2>&1
+  fi
+}
+if [[ ${#RUNTIME[@]} -gt 0 ]]; then
+  dir="$(mktemp -d)"
+  printf 'FROM %s\nRUN echo "CB-KERNEL $(uname -r)"\n' "$IMAGE" >"$dir/Dockerfile"
+  built="$(run_build "$dir")"
+  rm -rf "$dir"
+  if grep -qE "CB-KERNEL .*gvisor" <<<"$built"; then pass "a build runs in the gVisor sandbox"
+  else fail "a build does not run in the gVisor sandbox"; echo "$built" | tail -5 | sed 's/^/      /'; fi
+fi
 build_reaches() {   # build_reaches <host> <port>: 0 reachable, 1 not, 2 the build failed for another reason
   local dir out
   dir="$(mktemp -d)"
   printf 'FROM %s\nRUN if nc -z -w 3 %s %s; then echo CB-REACHABLE; exit 1; fi\n' "$IMAGE" "$1" "$2" >"$dir/Dockerfile"
-  out="$(docker build --no-cache --progress=plain -t "${PREFIX}-build" "$dir" 2>&1)"
+  out="$(run_build "$dir")"
   local rc=$?
   rm -rf "$dir"
   [[ $rc -eq 0 ]] && return 1
