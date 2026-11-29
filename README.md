@@ -114,7 +114,7 @@ With gVisor, a build runs in the sandbox too, not on the server's kernel: a buil
 
 ### What tenant mode insists on
 
-Nothing starts on a server whose firewall cannot be set, or that cannot limit what a container writes (`tenant.require_disk_limit`, on; a node installed with `--gvisor` on an empty Docker gets the disk area that limits it). Databases start no connection to a private address, and those whose users are their administrator (Redis, Valkey, MongoDB) run in gVisor too. A build that takes more than 12 GB of disk, or leaves less than 2 GB free, is stopped.
+Nothing starts on a server whose firewall cannot be set, and nothing new (what runs there already can be restarted) on one that cannot limit what a container writes (`tenant.require_disk_limit`, on; a node installed with `--gvisor` on an empty Docker gets the disk area that limits it). Databases start no connection to a private address, and those whose users are their administrator (Redis, Valkey, MongoDB) run in gVisor too. A build that takes more than 12 GB of disk, or leaves less than 2 GB free, is stopped.
 
 ### Node outages
 

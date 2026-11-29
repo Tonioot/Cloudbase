@@ -2,7 +2,7 @@ import logging
 import re
 from typing import Optional
 from dbs import engines as db_engines
-from containers import naming, quota, stats_logs as containers_stats_logs
+from containers import hardening, naming, quota, stats_logs as containers_stats_logs
 from dbs.docker import STOP_TIMEOUT_SECONDS, VolumeConflictError, VolumeMissingError, _client, _container_state, _get_container, _progress, _run_container, publish_address, published_binding, published_port, _volume_exists, container_name, volume_name
 
 log = logging.getLogger("cloudbase.databases")
@@ -16,9 +16,14 @@ def ensure_running(spec: dict) -> dict:
     """
     client = _client()
     db_id = int(spec["database_id"])
+    if spec.get("initialized"):            # it ran before: an update or a restart never leaves it without a container
+        spec = {**spec, "hardening": hardening.for_existing(spec.get("hardening"))}
     disk_ready = _ensure_disk(spec)
 
     container = _get_container(client, db_id)
+    if container is not None and (_publishes_elsewhere(container, db_id, spec.get("node_port"))
+                                  or _on_removed_network(container) or _outdated(container)):
+        hardening.check(spec.get("hardening"))         # a replacement that cannot be made leaves this one as it is
     if container is not None and _publishes_elsewhere(container, db_id, spec.get("node_port")):
         log.info("[db] %s publishes on another address than this node's; replacing it (the data stays)", container_name(db_id))
         container.remove(force=True, v=True)
@@ -135,6 +140,7 @@ def recreate(spec: dict) -> dict:
     client = _client()
     container = _get_container(client, int(spec["database_id"]))
     if container is not None:
+        hardening.check(hardening.for_existing(spec.get("hardening")))
         try:
             container.stop(timeout=STOP_TIMEOUT_SECONDS)
         except Exception:

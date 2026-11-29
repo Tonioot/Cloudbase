@@ -50,6 +50,17 @@ def check_runtime(runtime: str) -> None:
                                  "(run scripts/setup-gvisor.sh, or set tenant.runtime to \"\")")
 
 
+def for_existing(hardening: Optional[dict]) -> Optional[dict]:
+    """For something that runs here already and is started again: the disk limit is asked of what is new only, so an
+    update never takes down what a server was running."""
+    return {**hardening, "require_disk_limit": False} if hardening else hardening
+
+
+def check(hardening: Optional[dict]) -> None:
+    """Raise what apply() would raise, before a container that works is removed to make way for a new one."""
+    apply({}, hardening)
+
+
 def apply(run_kwargs: dict, hardening: Optional[dict]) -> None:
     """Add the hardening to docker run arguments. Raises RuntimeMissing when the sandbox runtime is not here: a
     container that should be sandboxed is never started without it."""

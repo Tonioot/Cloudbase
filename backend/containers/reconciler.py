@@ -19,7 +19,7 @@ import asyncio
 import logging
 import time
 
-from containers import egress, processes as pm, instances as containers_instances, quota, routes
+from containers import egress, hardening, processes as pm, instances as containers_instances, quota, routes
 
 _logger = logging.getLogger("cloudbase.agent")      # the node-agent log, also where the primary's reconciler writes
 
@@ -269,12 +269,14 @@ class Reconciler:
 
             await self._prepare(spec, progress)
             self._set(instance_id, "starting", spec_hash=wanted, substatus="creating_container")
+            options = {**runtime_options(spec, self._bind_host()), "spec_hash": wanted}
             if container is not None:
+                options["hardening"] = hardening.for_existing(options.get("hardening"))
+                await asyncio.to_thread(hardening.check, options.get("hardening"))         # before the old one goes
                 await asyncio.to_thread(pm.stop_docker_instance, app_id, instance_id)      # another spec, or exited
             container_id = await asyncio.to_thread(
                 pm.start_docker_instance, app_id, instance_id,
-                spec.get("internal_port", 8000), spec["external_port"], spec.get("env_vars") or {},
-                {**runtime_options(spec, self._bind_host()), "spec_hash": wanted})
+                spec.get("internal_port", 8000), spec["external_port"], spec.get("env_vars") or {}, options)
             self.started_at[instance_id] = time.monotonic()
             self.attempts.pop(instance_id, None)
             self._set(instance_id, "running", container_id=container_id, spec_hash=wanted)
