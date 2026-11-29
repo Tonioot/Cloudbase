@@ -356,6 +356,32 @@ def test_the_bypass_for_the_bridges_stays_below_the_project_addresses(wg, monkey
     assert ran.index(jump) > max(i for i, args in enumerate(ran) if "addrtype" in args)
 
 
+def test_after_a_reboot_the_chains_are_made_before_anything_points_at_them(wg, monkeypatch):
+    """The rules and chains are gone after a reboot, the stored routes are not: like iptables, this one refuses a jump to
+    a chain that does not exist yet."""
+    monkeypatch.setattr(wg, "run", lambda args, stdin=None: "")
+    wg.cmd_routes([], '{"routes": []}')                # stored before the reboot
+    chains, rules = set(), []
+
+    def run(args, stdin=None):
+        if args[0] == "iptables-restore":
+            chains.update(line[1:].split()[0] for line in stdin.splitlines() if line.startswith(":"))
+        elif "-N" in args:
+            chains.add(args[-1])
+        elif "-D" in args or "-C" in args:
+            raise wg.HelperError("no such rule")
+        elif "-j" in args and args[-1].startswith("CLOUDBASE-ROUTES") and args[-1] not in chains:
+            raise wg.HelperError(f"Chain '{args[-1]}' does not exist")
+        rules.append(args)
+        return ""
+    monkeypatch.setattr(wg, "run", run)
+    wg.cmd_boot([])
+    for table, parent, chain in (("nat", "PREROUTING", wg.ROUTES_CHAIN), ("nat", "POSTROUTING", wg.ROUTES_SNAT_CHAIN),
+                                 ("filter", "DOCKER-USER", wg.ROUTES_FWD_CHAIN)):
+        assert ["iptables", "-w", "5", "-t", table, "-I", parent, "-j", chain] in rules
+    assert any(wg.EGRESS_CHAIN in args for args in rules)          # the boot went on to the other rules
+
+
 def _fail_delete(wg, args):
     if "-D" in args or "-C" in args and "addrtype" in args:
         raise wg.HelperError("no such rule")

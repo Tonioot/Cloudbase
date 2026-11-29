@@ -354,8 +354,11 @@ def isolate_apps() -> None:
     # stays a connection to this machine, which the rules above refuse.
     for interface in (*APP_INTERFACES, "cbappx0"):
         _ensure_nat_bypass(interface)
-    if os.path.exists(_path(ROUTES_STORE)):               # project addresses were set here:
-        _routes_first()                                   # a bypass added just now must stay below them
+    if os.path.exists(_path(ROUTES_STORE)):               # project addresses were set here: a bypass added just now
+        try:                                              # must stay below them. All of it again: after a reboot
+            apply_routes(load_routes())                   # their chains are gone. Never stops what comes after.
+        except HelperError as exc:
+            print(f"warning: the project addresses could not be set: {exc}", file=sys.stderr)
 
 
 def check_allowed(items) -> list[tuple[str, int]]:
