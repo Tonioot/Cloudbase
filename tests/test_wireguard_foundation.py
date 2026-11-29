@@ -137,6 +137,12 @@ def test_docker_may_not_turn_a_connection_to_the_machine_into_one_to_another_con
     assert all(c[4:] == ["PREROUTING", "-i", c[c.index("-i") + 1], "-m", "addrtype", "--dst-type", "LOCAL", "-j", "ACCEPT"] for c in bypass)
 
 
+def _egress(calls, verb, chain):
+    """What was done to a chain of the mangle table."""
+    start = ["iptables", "-w", "5", "-t", "mangle", verb, chain]
+    return [c[len(start):] for c in calls if c[:len(start)] == start]
+
+
 def _fake_iptables(wg, monkeypatch):
     """A tiny iptables: it knows which chains and rules exist, so -C fails for what was not added."""
     calls, present = [], set()
@@ -145,8 +151,10 @@ def _fake_iptables(wg, monkeypatch):
         calls.append(args)
         table = "filter"
         words = list(args[1:])
-        if words[:2] == ["-t", "nat"]:
-            table, words = "nat", words[2:]
+        if words[:1] == ["-w"]:
+            words = words[2:]
+        if words[:1] == ["-t"]:
+            table, words = words[1], words[2:]
         verb, rest = words[0], tuple(words[1:])
         if verb == "-N":
             if (table, "N", rest[0]) in present:
@@ -165,10 +173,10 @@ def test_internet_only_apps_reach_the_internet_dns_and_what_is_listed_but_no_pri
     calls = _fake_iptables(wg, monkeypatch)
     wg.save_state({"role": "hub", "address": "10.77.0.1/16", "peers": []})
     wg.apply_egress(wg.check_allowed([{"ip": "10.77.0.2", "port": 20042}, {"ip": "10.77.0.2", "port": 20042}]))
-    rules = [c[3:] for c in calls if c[:3] == ["iptables", "-A", wg.EGRESS_CHAIN]]
-    assert rules[0] == ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]
-    assert ["-p", "udp", "--dport", "53", "-j", "ACCEPT"] in rules                       # the resolver is often on the home network
-    listed = ["-d", "10.77.0.2", "-p", "tcp", "--dport", "20042", "-j", "ACCEPT"]
+    rules = _egress(calls, "-A", wg.EGRESS_CHAIN)
+    assert rules[0] == ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]
+    assert ["-p", "udp", "--dport", "53", "-j", "RETURN"] in rules                       # the resolver is often on the home network
+    listed = ["-d", "10.77.0.2", "-p", "tcp", "--dport", "20042", "-j", "RETURN"]
     assert rules.count(listed) == 1                                                       # listed twice, opened once
     drops = [r for r in rules if r[-1] == "DROP"]
     for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "10.77.0.0/16"):
@@ -180,20 +188,21 @@ def test_internet_only_apps_reach_the_internet_dns_and_what_is_listed_but_no_pri
 def test_apps_without_outgoing_connections_reach_only_what_is_listed(wg, monkeypatch):
     calls = _fake_iptables(wg, monkeypatch)
     wg.apply_egress(wg.check_allowed([{"ip": "10.77.0.2", "port": 20042}]))
-    rules = [c[3:] for c in calls if c[:3] == ["iptables", "-A", wg.CLOSED_CHAIN]]
-    assert rules == [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],       # the answers to what came in
-                     ["-d", "10.77.0.2", "-p", "tcp", "--dport", "20042", "-j", "ACCEPT"],
+    rules = _egress(calls, "-A", wg.CLOSED_CHAIN)
+    assert rules == [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"],       # the answers to what came in
+                     ["-d", "10.77.0.2", "-p", "tcp", "--dport", "20042", "-j", "RETURN"],
                      ["-j", "DROP"]]                                                                 # and not even DNS
-    jumps = [c for c in calls if c[:3] == ["iptables", "-I", "FORWARD"]]
-    assert jumps == [["iptables", "-I", "FORWARD", "-i", "cbapps0", "-j", wg.EGRESS_CHAIN],
-                     ["iptables", "-I", "FORWARD", "-i", "cbappx0", "-j", wg.CLOSED_CHAIN]]
+    assert _egress(calls, "-I", "FORWARD") == [["-i", "cbapps0", "-j", wg.EGRESS_CHAIN], ["-i", "cbappx0", "-j", wg.CLOSED_CHAIN]]
+    # nothing of it where Docker's own rules come first; what an earlier version put there is taken away
+    assert not [c for c in calls if "-t" not in c and ("-A" in c or "-I" in c)]
+    assert ["iptables", "-w", "5", "-D", "FORWARD", "-i", "cbapps0", "-j", wg.EGRESS_CHAIN] in calls
 
 
 def test_applying_the_lists_twice_adds_no_second_jump(wg, monkeypatch):
     calls = _fake_iptables(wg, monkeypatch)
     wg.apply_egress([])
     wg.apply_egress([("10.77.0.2", 20042)])
-    assert len([c for c in calls if c[:3] == ["iptables", "-I", "FORWARD"]]) == 2
+    assert len(_egress(calls, "-I", "FORWARD")) == 2
 
 
 def test_the_destinations_are_checked_and_kept_for_the_next_boot(wg, monkeypatch):

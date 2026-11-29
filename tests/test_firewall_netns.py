@@ -224,8 +224,9 @@ def run_inbound(lab: Lab) -> list[str]:
 def forward_jumps(lab: Lab) -> dict[str, int]:
     """How often each of our chains is called from FORWARD and INPUT."""
     counts: dict[str, int] = {}
-    for table in ("FORWARD", "INPUT"):
-        for line in lab.iptables("-S", table).splitlines():
+    for table, args in (("FORWARD", ("-S", "FORWARD")), ("FORWARD", ("-t", "mangle", "-S", "FORWARD")),
+                        ("INPUT", ("-S", "INPUT"))):
+        for line in lab.iptables(*args).splitlines():
             if line.startswith(f"-A {table} ") and " -j CLOUDBASE-" in line:
                 key = f"{table} {line.split(' -i ')[1].split()[0]}"
                 counts[key] = counts.get(key, 0) + 1
@@ -257,10 +258,16 @@ def check_everything() -> list[str]:
         # After a reboot the chains are gone; the helper's boot command puts them back, with the stored list
         for table in ("FORWARD", "INPUT"):
             lab.iptables("-F", table)
+        lab.iptables("-t", "mangle", "-F", "FORWARD")
         problems += [f"flushed, so open: {m}" for m in run_scenarios(lab, [("the home network", "internet", "tcp", LAN, 443, True)])]
         lab.helper_run("boot")
         problems += [f"after boot: {m}" for m in run_scenarios(lab, scenarios(LISTED))]
         problems += run_inbound(lab)
+
+        # Docker starts after that and puts rules that accept its networks' traffic above everything in the filter table
+        lab.iptables("-I", "FORWARD", "-j", "ACCEPT")
+        problems += [f"with Docker's rules on top: {m}" for m in run_scenarios(lab, scenarios(LISTED))]
+        lab.iptables("-D", "FORWARD", "-j", "ACCEPT")
 
         # A destination that is taken away is closed again
         lab.rules([])

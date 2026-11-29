@@ -354,6 +354,11 @@ def isolate_apps() -> None:
     # stays a connection to this machine, which the rules above refuse.
     for interface in (*APP_INTERFACES, "cbappx0"):
         _ensure_nat_bypass(interface)
+    if os.path.exists(_path(ROUTES_STORE)):               # project addresses were set here: a bypass added just now
+        try:                                              # must stay below them. All of it again: after a reboot
+            apply_routes(load_routes())                   # their chains are gone. Never stops what comes after.
+        except HelperError as exc:
+            print(f"warning: the project addresses could not be set: {exc}", file=sys.stderr)
 
 
 def check_allowed(items) -> list[tuple[str, int]]:
@@ -368,6 +373,35 @@ def check_allowed(items) -> list[tuple[str, int]]:
     return sorted(set(found))
 
 
+def _fill_egress(chain: str, bridge: str, rules: list[list[str]]) -> None:
+    """An egress chain, in the mangle table: Docker has no rules there. In the filter table it accepts what its own
+    networks send, and at boot it puts that above whatever was there before it, so a restriction below it is never
+    reached. RETURN lets a packet go on to the filter table; DROP ends it."""
+    mangle = ["iptables", "-w", "5", "-t", "mangle"]
+    try:
+        run([*mangle, "-N", chain])
+    except HelperError:
+        pass                                                      # it exists
+    run([*mangle, "-F", chain])
+    for rule in rules:
+        run([*mangle, "-A", chain, *rule])
+    jump = ["FORWARD", "-i", bridge, "-j", chain]
+    try:
+        run([*mangle, "-C", *jump])
+    except HelperError:
+        run([*mangle, "-I", *jump])
+
+
+def _forget_filter_egress() -> None:
+    """What an earlier version put in the filter table, once the rules above are in place."""
+    for bridge, chain in ((EGRESS_BRIDGE, EGRESS_CHAIN), (CLOSED_BRIDGE, CLOSED_CHAIN)):
+        for args in (["-D", "FORWARD", "-i", bridge, "-j", chain], ["-F", chain], ["-X", chain]):
+            try:
+                run(["iptables", "-w", "5", *args])
+            except HelperError:
+                pass                                              # nothing of it left
+
+
 def apply_egress(allowed: list[tuple[str, int]]) -> None:
     """Containers on the apps network with internet-only access can connect to the internet, to DNS, to what is listed
     (the apps and databases they are connected to on other nodes) and to nothing else that is private: not the home
@@ -376,20 +410,19 @@ def apply_egress(allowed: list[tuple[str, int]]) -> None:
     private = list(PRIVATE_NETWORKS)
     if state.get("address"):
         private.append(str(ipaddress.ip_interface(check_interface(state["address"])).network))
-    rules = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
-             ["-p", "udp", "--dport", "53", "-j", "ACCEPT"],
-             ["-p", "tcp", "--dport", "53", "-j", "ACCEPT"]]
-    rules += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"] for ip, port in allowed]
+    rules = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"],
+             ["-p", "udp", "--dport", "53", "-j", "RETURN"],
+             ["-p", "tcp", "--dport", "53", "-j", "RETURN"]]
+    rules += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "RETURN"] for ip, port in allowed]
     rules += [["-d", network, "-j", "DROP"] for network in private]
-    _fill_chain(EGRESS_CHAIN, rules)
-    _ensure_jump("FORWARD", EGRESS_BRIDGE, EGRESS_CHAIN)
+    _fill_egress(EGRESS_CHAIN, EGRESS_BRIDGE, rules)
     # Apps without outgoing connections: answers to what came in, the listed destinations, and nothing else (not even
     # DNS: names of the apps they are connected to are resolved by Docker itself, inside the container)
-    closed = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]]
-    closed += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"] for ip, port in allowed]
+    closed = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]]
+    closed += [["-d", ip, "-p", "tcp", "--dport", str(port), "-j", "RETURN"] for ip, port in allowed]
     closed += [["-j", "DROP"]]
-    _fill_chain(CLOSED_CHAIN, closed)
-    _ensure_jump("FORWARD", CLOSED_BRIDGE, CLOSED_CHAIN)
+    _fill_egress(CLOSED_CHAIN, CLOSED_BRIDGE, closed)
+    _forget_filter_egress()
 
 
 def load_egress() -> list[tuple[str, int]]:
@@ -397,6 +430,109 @@ def load_egress() -> list[tuple[str, int]]:
         with open(_path(EGRESS_STORE)) as f:
             return check_allowed(json.load(f).get("allow", []))
     except (FileNotFoundError, ValueError, AttributeError):
+        return []
+
+
+# ── fixed addresses inside projects ────────────────────────────────────────────
+# A container of a project reaches the project's apps and databases at this machine's address on the project's network;
+# these rules forward that to wherever each one runs now (backend/containers/routes.py).
+ROUTES_CHAIN = "CLOUDBASE-ROUTES"               # nat: where an address goes
+ROUTES_SNAT_CHAIN = "CLOUDBASE-ROUTES-SNAT"     # nat: the target answers this machine, which passes it back
+ROUTES_FWD_CHAIN = "CLOUDBASE-ROUTES-FWD"       # filter: Docker separates its networks; exactly these may cross
+ROUTES_STORE = "routes.json"
+MAX_ROUTES = 5000
+MAX_TARGETS = 100
+BRIDGE_RE = re.compile(r"cbl[a-z0-9]{1,12}")    # the networks of projects (and app links): all of Cloudbase's start so
+
+
+def check_target_ip(value: str) -> str:
+    ip = ipaddress.ip_address(check_ip(value))
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+        raise HelperError("the address must be that of a container or a node")
+    return str(ip)
+
+
+def check_any_port(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        raise HelperError("not a port")
+    return value
+
+
+def check_routes(items) -> list[dict]:
+    if not isinstance(items, list) or len(items) > MAX_ROUTES:
+        raise HelperError("expected a list of at most %d routes" % MAX_ROUTES)
+    found, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise HelperError("each route must be an object")
+        bridge = item.get("bridge")
+        if not isinstance(bridge, str) or not BRIDGE_RE.fullmatch(bridge):
+            raise HelperError("not the network of a project")
+        targets = item.get("targets")
+        if not isinstance(targets, list) or not 1 <= len(targets) <= MAX_TARGETS or not all(isinstance(t, dict) for t in targets):
+            raise HelperError("a route needs its targets")
+        route = {"bridge": bridge, "gateway": check_target_ip(item.get("gateway")), "port": check_any_port(item.get("port")),
+                 "targets": [{"ip": check_target_ip(t.get("ip")), "port": check_any_port(t.get("port"))} for t in targets]}
+        key = (route["bridge"], route["gateway"], route["port"])
+        if key in seen:
+            raise HelperError("two routes for one address")
+        seen.add(key)
+        found.append(route)
+    return found
+
+
+def routes_rules(routes: list[dict]) -> str:
+    """The input of iptables-restore: the three chains, replaced in one step, so there is no moment without rules."""
+    nat = ["*nat", f":{ROUTES_CHAIN} - [0:0]", f":{ROUTES_SNAT_CHAIN} - [0:0]"]
+    for route in routes:
+        match = f"-A {ROUTES_CHAIN} -i {route['bridge']} -d {route['gateway']}/32 -p tcp -m tcp --dport {route['port']}"
+        left = len(route["targets"])
+        for target in route["targets"]:
+            # each new connection to one of the targets, all equally often: 1 in n, then 1 in the n - 1 that are left
+            share = f" -m statistic --mode random --probability {1 / left:.10f}" if left > 1 else ""
+            nat.append(f"{match}{share} -j DNAT --to-destination {target['ip']}:{target['port']}")
+            left -= 1
+    forward = ["*filter", f":{ROUTES_FWD_CHAIN} - [0:0]"]
+    for gateway in sorted({r["gateway"] for r in routes}):
+        match = f"-m conntrack --ctstate DNAT --ctorigdst {gateway}"
+        nat.append(f"-A {ROUTES_SNAT_CHAIN} {match} -j MASQUERADE")
+        forward.append(f"-A {ROUTES_FWD_CHAIN} {match} -j ACCEPT")
+    return "\n".join(nat + ["COMMIT"] + forward + ["COMMIT"]) + "\n"
+
+
+def _jump_first(table: str, parent: str, chain: str) -> None:
+    """Make `parent` go to `chain` before any of its other rules."""
+    jump = [parent, "-j", chain]
+    for _ in range(10):                                   # wherever it is now, once or more
+        try:
+            run(["iptables", "-w", "5", "-t", table, "-D", *jump])
+        except HelperError:
+            break                                         # none left
+    run(["iptables", "-w", "5", "-t", table, "-I", *jump])
+
+
+def _routes_first() -> None:
+    _jump_first("nat", "PREROUTING", ROUTES_CHAIN)        # before the rules that leave these bridges alone (_ensure_nat_bypass)
+    _jump_first("nat", "POSTROUTING", ROUTES_SNAT_CHAIN)
+    try:
+        run(["iptables", "-w", "5", "-N", "DOCKER-USER"])   # Docker keeps what is in it; at boot it may not exist yet
+    except HelperError:
+        pass
+    _jump_first("filter", "DOCKER-USER", ROUTES_FWD_CHAIN)
+
+
+def apply_routes(routes: list[dict]) -> None:
+    if routes:
+        run(["sysctl", "-q", "-w", "net.ipv4.ip_forward=1"])
+    run(["iptables-restore", "-w", "5", "--noflush"], stdin=routes_rules(routes))
+    _routes_first()
+
+
+def load_routes() -> list[dict]:
+    try:
+        with open(_path(ROUTES_STORE)) as f:
+            return check_routes(json.load(f).get("routes", []))
+    except (FileNotFoundError, ValueError, AttributeError, HelperError):
         return []
 
 
@@ -417,6 +553,19 @@ def cmd_egress(_args, stdin_text: str | None = None) -> str:
     _write(_path(EGRESS_STORE), json.dumps({"allow": [{"ip": ip, "port": port} for ip, port in allowed]}))   # kept for the next boot
     apply_egress(allowed)
     return json.dumps({"allowed": len(allowed)})
+
+
+def cmd_routes(_args, stdin_text: str | None = None) -> str:
+    text = sys.stdin.read(MAX_STDIN + 1) if stdin_text is None else stdin_text
+    if len(text) > MAX_STDIN:
+        raise HelperError("input too large")
+    try:
+        routes = check_routes(json.loads(text).get("routes"))
+    except (ValueError, AttributeError):
+        raise HelperError("input is not JSON")
+    apply_routes(routes)
+    _write(_path(ROUTES_STORE), json.dumps({"routes": routes}))            # kept for the next boot
+    return json.dumps({"routes": len(routes)})
 
 
 def cmd_forward(_args, stdin_text: str | None = None) -> str:
@@ -522,6 +671,7 @@ def cmd_boot(_args) -> str:
         up = True
     isolate_apps()                                  # the rules do not survive a reboot
     apply_egress(load_egress())
+    apply_routes(load_routes())
     return json.dumps({"up": up})
 
 
@@ -533,7 +683,7 @@ def cmd_down(_args) -> str:
 
 COMMANDS = {"keygen": cmd_keygen, "hub": cmd_hub, "node": cmd_node, "peers": cmd_peers,
             "status": cmd_status, "boot": cmd_boot, "down": cmd_down, "isolate": cmd_isolate, "egress": cmd_egress,
-            "forward": cmd_forward}
+            "forward": cmd_forward, "routes": cmd_routes}
 
 
 def main(argv: list[str]) -> int:
