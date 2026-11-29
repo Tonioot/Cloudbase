@@ -8,7 +8,7 @@ from fastapi import Depends, Body, HTTPException, APIRouter
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from core.database import get_db
-from core import auth, token_vault, config as _cfg, system_config as _syscfg
+from core import auth, tenant, token_vault, config as _cfg, system_config as _syscfg
 from workers import log_settings
 from nginx import own_certificate
 from nginx import paths as nginx_paths
@@ -133,6 +133,13 @@ async def set_brand(req: BrandRequest, db: AsyncSession = Depends(get_db), _: di
         log.warning("Writing the unknown-host page failed: %s", msg)
         raise HTTPException(500, "The brand is saved, but the page could not be written; try again")
     return brand
+
+
+@router.get("/api/system/tenant")
+async def get_tenant(_: dict = Depends(auth.require_permission("nodes.view", "system.platform"))):
+    """Whether apps of strangers are shut in here (core/tenant.py): for a platform that only uses a server where they are."""
+    on = tenant.enabled()
+    return {"enabled": on, "runtime": str(tenant.settings().get("runtime") or "") if on else ""}
 
 
 @router.get("/api/system/capacity")

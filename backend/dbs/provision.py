@@ -15,7 +15,9 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 
 
-MIN_MEMORY_MB = {"redis": 32, "valkey": 32, "postgres": 128}
+# MongoDB: its first start also makes the login. Killed for lack of memory then, it comes back without one for good; in
+# the sandbox that happened with 384 MB.
+MIN_MEMORY_MB = {"redis": 32, "valkey": 32, "postgres": 128, "mongodb": 512}
 
 
 DEFAULT_MIN_MEMORY_MB = 256
@@ -39,7 +41,7 @@ def _spec(database: Database) -> dict:
         "cpu_limit": cpu_limit,
         "memory_limit_mb": memory_limit_mb,
         "disk_limit_mb": database.disk_limit_mb,
-        "hardening": tenant.hardening(database=True),
+        "hardening": tenant.hardening(database=True, engine=database.engine),
         "node_port": database.node_port,
         "initialized": database.initialized_at is not None,
         "volume_token": _volume_token(database),

@@ -6,7 +6,8 @@ import subprocess
 import threading
 from collections import deque
 from dbs import lifecycle as dbs_lifecycle, proxy as db_proxy
-from containers.buildkit import _BUILD_SECRET_ID, buildkit_available, resource_limit_args, resource_limits_supported
+from containers import firewall, hardening as containers_hardening, sandbox_build
+from containers.buildkit import _BUILD_SECRET_ID, PROTECTED_ENV, buildkit_available, resource_limit_args, resource_limits_supported
 from containers.cleanup import _cleanup_before_build
 from containers.client import _get_client
 from containers.dockerfiles import _ARG_NAME_RE, _declared_build_args, ensure_dockerfile, has_custom_dockerfile
@@ -104,13 +105,6 @@ def _emit_build_event(app_id: int, event: dict, push_line_fn) -> None:
         push_line_fn(app_id, f"[Docker build] {' '.join(parts)}")
 
 
-# Process variables a build arg must never overwrite: the docker CLI reads them.
-_PROTECTED_ENV = {
-    "PATH", "HOME", "USERPROFILE", "APPDATA", "TEMP", "TMP", "SYSTEMROOT",
-    "LD_PRELOAD", "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR",
-}
-
-
 def _env_hash(build_env: dict) -> str:
     """Stable fingerprint of the build env. A hash is all that reaches the image."""
     import hashlib
@@ -202,6 +196,45 @@ def _write_secret_file(build_env: dict) -> str:
     return path
 
 
+def _failed(app_id: int, push_line_fn, code: int, lines: list[str], memory_mb, killed: bool = False) -> None:
+    """Say why a build failed. `killed`: the whole builder was stopped by its memory limit."""
+    # BuildKit ends with the output of the failed step, then a "Dockerfile:N" excerpt
+    # and a generic ERROR line. The excerpt says nothing; the step's output is the cause.
+    cut = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Dockerfile:")), None)
+    body = lines[:cut] if cut else [l for l in lines if not l.startswith(("ERROR: failed to", "error: failed to"))]
+    shown = [l for l in body if l.strip("- ")][-12:]
+    if memory_mb and (killed or any(_OUT_OF_MEMORY.search(l) for l in lines)):
+        push_line_fn(app_id, f"[Docker] The build ran out of memory: it may use {memory_mb} MB. Choose a bigger size.")
+        raise RuntimeError(f"The build ran out of memory: it may use {memory_mb} MB. Choose a bigger size. | "
+                           + " | ".join(shown))
+    raise RuntimeError(f"docker build failed (exit {code}): " + " | ".join(shown))
+
+
+def _build_in_sandbox(
+    app_id: int, app_dir: str, img: str, push_line_fn,
+    buildargs=None, labels=None, secret_env=None, timeout_seconds=None, limits=None, runtime="",
+) -> None:
+    containers_hardening.check_runtime(runtime)       # never without it: the build fails instead
+    firewall.ensure()
+    secret_path = None
+    try:
+        if secret_env:
+            secret_path = _write_secret_file(secret_env)
+        code, lines, timed_out = sandbox_build.build(
+            app_id, app_dir, img, push_line_fn, buildargs=buildargs, labels=labels, secret_file=secret_path,
+            timeout_seconds=timeout_seconds, limits=limits, runtime=runtime)
+        if timed_out:
+            raise RuntimeError(f"docker build took longer than {timeout_seconds} s and was stopped")
+        if code != 0:
+            _failed(app_id, push_line_fn, code, lines, (limits or {}).get("memory_mb"), killed=code == 137)
+    finally:
+        if secret_path:
+            try:
+                os.remove(secret_path)
+            except OSError:
+                pass
+
+
 def _build_with_cli(
     app_id: int, app_dir: str, img: str, push_line_fn,
     buildargs=None, labels=None, secret_env=None, host_network=False, timeout_seconds=None, limits=None,
@@ -227,7 +260,7 @@ def _build_with_cli(
     for k, v in (buildargs or {}).items():
         if k == "CB_ENV_HASH":
             cmd += ["--build-arg", f"{k}={v}"]   # a hash, not sensitive
-        elif k in _PROTECTED_ENV or k.startswith("DOCKER_"):
+        elif k in PROTECTED_ENV or k.startswith("DOCKER_"):
             log.warning("[docker] Skipping build arg %s: name is reserved", k)
         else:
             cmd += ["--build-arg", k]
@@ -271,17 +304,7 @@ def _build_with_cli(
         if timed_out.is_set():
             raise RuntimeError(f"docker build took longer than {timeout_seconds} s and was stopped")
         if proc.returncode != 0:
-            lines = list(tail)
-            # BuildKit ends with the output of the failed step, then a "Dockerfile:N" excerpt
-            # and a generic ERROR line. The excerpt says nothing; the step's output is the cause.
-            cut = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Dockerfile:")), None)
-            body = lines[:cut] if cut else [l for l in lines if not l.startswith("ERROR: failed to")]
-            shown = [l for l in body if l.strip("- ")][-12:]
-            if memory_mb and any(_OUT_OF_MEMORY.search(l) for l in lines):
-                push_line_fn(app_id, f"[Docker] The build ran out of memory: it may use {memory_mb} MB. Choose a bigger size.")
-                raise RuntimeError(f"The build ran out of memory: it may use {memory_mb} MB. Choose a bigger size. | "
-                                   + " | ".join(shown))
-            raise RuntimeError(f"docker build failed (exit {proc.returncode}): " + " | ".join(shown))
+            _failed(app_id, push_line_fn, proc.returncode, list(tail), memory_mb)
     finally:
         if secret_path:
             try:
@@ -295,6 +318,10 @@ def _run_build(
     buildargs=None, labels=None, secret_env=None, host_network=False, hardening=None, limits=None,
 ) -> None:
     timeout = int((hardening or {}).get("build_timeout_seconds") or 0) or None
+    runtime = str((hardening or {}).get("runtime") or "")
+    if runtime:           # tenant mode with a sandbox: the build runs in it too
+        return _build_in_sandbox(app_id, app_dir, img, push_line_fn, buildargs, labels, secret_env,
+                                 timeout_seconds=timeout, limits=limits, runtime=runtime)
     if buildkit_available():
         try:
             return _build_with_cli(app_id, app_dir, img, push_line_fn, buildargs, labels, secret_env, host_network,
@@ -381,7 +408,8 @@ def build_image(
 
         # Generated Dockerfiles read the env from a BuildKit secret instead of
         # ARGs, so the values stay out of the image history and layers.
-        use_secret = bool(build_env) and buildkit_available()
+        sandboxed = bool((hardening or {}).get("runtime"))
+        use_secret = bool(build_env) and (sandboxed or buildkit_available())
         if "CB_ENV_HASH" in declared:
             buildargs["CB_ENV_HASH"] = _env_hash(key_env)
         if build_env and not use_secret and not buildargs:

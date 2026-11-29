@@ -9,7 +9,7 @@ from typing import Optional
 from containers.client import _get_client, is_docker_available
 from containers.locks import _build_locks, _build_locks_guard
 from containers.naming import image_name
-from containers import disk_area, processes as pm
+from containers import disk_area, processes as pm, sandbox_build
 
 log = logging.getLogger("cloudbase.docker")
 
@@ -88,6 +88,11 @@ def cleanup_docker(aggressive: bool = False, own_app_id: Optional[int] = None) -
             result["cache_bytes"] = int(pruned.get("SpaceReclaimed") or 0)
         except Exception as e:
             result["errors"].append(f"build cache: {e}")
+        if aggressive:                       # the caches of the sandboxed builds too: they only save time
+            try:
+                remove_build_caches(lambda app_id: app_id != own_app_id)
+            except Exception as e:
+                result["errors"].append(f"build caches: {e}")
 
         result["disk_percent_before"] = disk_before
         result["disk_percent_after"] = disk_percent()
@@ -122,9 +127,25 @@ def remove_image(app_id: int) -> None:
         log.info("[docker] Removed image %s", img)
     except Exception:
         pass
+    sandbox_build.forget(app_id)
+
+
+def remove_build_caches(unwanted) -> int:
+    """Remove the build caches (containers/sandbox_build.py) of the apps `unwanted(id)` says; how many went."""
+    removed = 0
+    for volume in _get_client().volumes.list():
+        found = _BUILD_CACHE.fullmatch(volume.name)
+        if found and unwanted(int(found.group(1))):
+            try:
+                volume.remove()                              # not forced: never from under a build
+                removed += 1
+            except Exception:
+                pass
+    return removed
 
 
 _APP_IMAGE = re.compile(r"^cloudbase/app-(\d+):")
+_BUILD_CACHE = re.compile(r"cloudbase-buildcache-app-(\d+)")
 _APP_FOLDER = re.compile(r"^app-(\d+)(\.tmp)?$")
 
 
@@ -149,6 +170,10 @@ def remove_leftovers(keep: set, up_to: int) -> dict:
                         log.debug("[docker] %s stays for now: %s", tag, e)
     except Exception as e:
         log.debug("[docker] could not look for the images of deleted apps: %s", e)
+    try:
+        remove_build_caches(gone)
+    except Exception as e:
+        log.debug("[docker] could not look for the build caches of deleted apps: %s", e)
     try:
         names = os.listdir(pm.APPS_BASE_DIR)
     except OSError:

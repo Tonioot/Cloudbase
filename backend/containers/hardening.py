@@ -5,7 +5,7 @@ Used for instances, cron jobs and databases, on every machine. Without hardening
 import threading
 from typing import Optional
 
-from containers import disk_area
+from containers import disk_area, firewall
 from containers.client import _get_client
 
 NOFILE = 65536
@@ -16,6 +16,15 @@ _lock = threading.Lock()
 
 class RuntimeMissing(RuntimeError):
     pass
+
+
+class DiskLimitMissing(RuntimeError):
+    pass
+
+
+DISK_LIMIT_MISSING = ("This server cannot limit what a container writes, so one app could fill its disk: nothing new "
+                      "is started here. Add a new node (it gets its own disk area) and move to it, or set "
+                      "tenant.require_disk_limit to false to accept the risk")
 
 
 def _available_runtimes() -> set:
@@ -46,6 +55,7 @@ def apply(run_kwargs: dict, hardening: Optional[dict]) -> None:
     container that should be sandboxed is never started without it."""
     if not hardening:
         return
+    firewall.ensure()                       # tenant mode: not on a machine whose firewall is not there
     run_kwargs["cap_drop"] = ["ALL"]
     run_kwargs["cap_add"] = list(hardening.get("cap_add") or [])
     run_kwargs["pids_limit"] = int(hardening.get("pids_limit") or 512)
@@ -58,5 +68,9 @@ def apply(run_kwargs: dict, hardening: Optional[dict]) -> None:
     if runtime:
         check_runtime(runtime)
         run_kwargs["runtime"] = runtime
-    if int(hardening.get("disk_mb") or 0) > 0 and disk_area.limit_supported(lambda: _get_client().info()):      # elsewhere: no limit
-        run_kwargs["storage_opt"] = {"size": f"{int(hardening['disk_mb'])}M"}
+    disk = int(hardening.get("disk_mb") or 0)
+    if disk > 0:
+        if disk_area.limit_supported(lambda: _get_client().info()):
+            run_kwargs["storage_opt"] = {"size": f"{disk}M"}
+        elif hardening.get("require_disk_limit"):
+            raise DiskLimitMissing(DISK_LIMIT_MISSING)

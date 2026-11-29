@@ -61,6 +61,12 @@ def resource_limit_args(cpu: Optional[float], memory_mb: Optional[int]) -> list[
 
 _BUILD_SECRET_ID = "buildenv"
 
+# Process variables a build arg must never overwrite: the docker CLI reads them.
+PROTECTED_ENV = {
+    "PATH", "HOME", "USERPROFILE", "APPDATA", "TEMP", "TMP", "SYSTEMROOT",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "XDG_RUNTIME_DIR",
+}
+
 
 def _run(cmd: str, cache_dirs=()) -> str:
     """`RUN cmd`, with persistent cache mounts when BuildKit is available."""

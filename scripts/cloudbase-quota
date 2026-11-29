@@ -281,6 +281,7 @@ TENANT_CHAIN = "CLOUDBASE-TENANT"
 BUILD_INPUT_CHAIN = "CLOUDBASE-BUILDS-IN"
 TENANT_FLAG = "/var/lib/cloudbase-tenant"   # exists while tenant mode is on: `boot` puts the rules back
 BUILD_BRIDGE = "docker0"       # builds run their steps on Docker's default bridge; Cloudbase's containers never do
+DATABASE_BRIDGES = "cbdb+"
 MAIL_FROM = ("cbapps0", "cbappl0", "cbappx0", "cbl+", "cbdb+", BUILD_BRIDGE)
 PRIVATE = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10")
 
@@ -299,6 +300,10 @@ def tenant_rules() -> tuple[list[list[str]], list[list[str]]]:
                 ["-i", BUILD_BRIDGE, "-p", "udp", "--dport", "53", "-j", "RETURN"],
                 ["-i", BUILD_BRIDGE, "-p", "tcp", "--dport", "53", "-j", "RETURN"]]
     forward += [["-i", BUILD_BRIDGE, "-d", network, "-j", "DROP"] for network in PRIVATE]
+    # A database answers who connects to it and starts nothing towards a private address: whoever takes one over gets no
+    # further. Between the containers on its own network (an app linked to it) nothing changes.
+    forward += [["-i", DATABASE_BRIDGES, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]]
+    forward += [["-i", DATABASE_BRIDGES, "!", "-o", DATABASE_BRIDGES, "-d", network, "-j", "DROP"] for network in PRIVATE]
     to_machine = [["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"],
                   ["-p", "udp", "--dport", "53", "-j", "RETURN"],
                   ["-p", "tcp", "--dport", "53", "-j", "RETURN"],

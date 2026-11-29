@@ -87,12 +87,43 @@ if app 'mknod /tmp/x c 1 1'; then fail "can create device files (MKNOD)"; else p
 if app 'chroot / true'; then fail "can chroot (SYS_CHROOT)"; else pass "cannot chroot"; fi
 [[ ${#RUNTIME[@]} -gt 0 ]] && pass "gVisor (runsc) sandbox is used" || echo "  note: gVisor is not installed here (scripts/setup-gvisor.sh)"
 
+echo "A database"
+DB_NET="${PREFIX}-db"
+docker network create -o com.docker.network.bridge.name="cbdb$((90000 + $$ % 9999))" "$DB_NET" >/dev/null
+check_database() {   # check_database <host> <port> <what>
+  if docker run --rm --network "$DB_NET" "$IMAGE" nc -z -w 3 "$1" "$2" >/dev/null 2>&1; then fail "a database can reach $3 ($1:$2)"
+  else pass "a database cannot reach $3"; fi
+}
+check_database 169.254.169.254 80 "the cloud metadata address"
+check_database "$HUB_IP" 7823 "the primary over the node network"
+check_database "$HUB_IP" 22 "SSH on the primary over the node network"
+docker network rm "$DB_NET" >/dev/null 2>&1
+
 echo "A build"
+BUILDER="moby/buildkit:v0.25.1"          # what Cloudbase builds with in tenant mode (backend/containers/sandbox_build.py)
+run_build() {   # run_build <directory with a Dockerfile>: build it the way Cloudbase does
+  if [[ ${#RUNTIME[@]} -gt 0 ]]; then
+    docker run --rm --runtime runsc --network bridge --cap-add ALL --security-opt seccomp=unconfined \
+      --security-opt apparmor=unconfined --security-opt systempaths=unconfined "${RESOLV[@]}" \
+      -v "$1:/cb/context:ro" -e BUILDKITD_FLAGS=--oci-worker-net=host --entrypoint buildctl-daemonless.sh "$BUILDER" \
+      build --progress=plain --no-cache --frontend dockerfile.v0 --local context=/cb/context --local dockerfile=/cb/context 2>&1
+  else
+    docker build --no-cache --progress=plain -t "${PREFIX}-build" "$1" 2>&1
+  fi
+}
+if [[ ${#RUNTIME[@]} -gt 0 ]]; then
+  dir="$(mktemp -d)"
+  printf 'FROM %s\nRUN echo "CB-KERNEL $(uname -r)"\n' "$IMAGE" >"$dir/Dockerfile"
+  built="$(run_build "$dir")"
+  rm -rf "$dir"
+  if grep -qE "CB-KERNEL .*gvisor" <<<"$built"; then pass "a build runs in the gVisor sandbox"
+  else fail "a build does not run in the gVisor sandbox"; echo "$built" | tail -5 | sed 's/^/      /'; fi
+fi
 build_reaches() {   # build_reaches <host> <port>: 0 reachable, 1 not, 2 the build failed for another reason
   local dir out
   dir="$(mktemp -d)"
   printf 'FROM %s\nRUN if nc -z -w 3 %s %s; then echo CB-REACHABLE; exit 1; fi\n' "$IMAGE" "$1" "$2" >"$dir/Dockerfile"
-  out="$(docker build --no-cache --progress=plain -t "${PREFIX}-build" "$dir" 2>&1)"
+  out="$(run_build "$dir")"
   local rc=$?
   rm -rf "$dir"
   [[ $rc -eq 0 ]] && return 1

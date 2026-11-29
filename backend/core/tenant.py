@@ -29,15 +29,19 @@ def settings() -> dict:
     return _cfg.get_tenant()
 
 
-def hardening(database: bool = False) -> Optional[dict]:
-    """What a container must get, for the spec; None with tenant mode off. A database gets the sandbox only when
-    asked for (sandbox_databases): its users can't run programs (engines.PG_ROLES_SCRIPT), and it is the part that
-    the sandbox slows down most."""
+# Engines whose login is the database's own administrator: its user can reconfigure it, so a hole in it is theirs to use
+ADMIN_ENGINES = ("redis", "valkey", "mongodb")
+
+
+def hardening(database: bool = False, engine: str = "") -> Optional[dict]:
+    """What a container must get, for the spec; None with tenant mode off. A database whose user is its administrator
+    (ADMIN_ENGINES) gets the sandbox; the others only when asked for (sandbox_databases): their users are ordinary ones
+    (engines.PG_ROLES_SCRIPT), and it is the part that the sandbox slows down most."""
     if not enabled():
         return None
     s = settings()
     runtime = str(s.get("runtime") or "")
-    if database and not s.get("sandbox_databases"):
+    if database and engine not in ADMIN_ENGINES and not s.get("sandbox_databases"):
         runtime = ""
     return {
         "cap_add": list(CAPABILITIES),
@@ -46,6 +50,7 @@ def hardening(database: bool = False) -> Optional[dict]:
         "disk_mb": int(s.get("container_disk_mb") if s.get("container_disk_mb") is not None else 1024),
         "build_timeout_seconds": int(s.get("build_timeout_seconds") or 1800),
         "isolated_build": True,
+        "require_disk_limit": bool(s.get("require_disk_limit", True)),
     }
 
 

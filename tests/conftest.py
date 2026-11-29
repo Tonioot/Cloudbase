@@ -33,6 +33,14 @@ def buildkit(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_firewall(monkeypatch):
+    """Tests never call the root helpers: a start with hardening finds the firewall in place. test_server_safety.py
+    tests the real check."""
+    from containers import firewall
+    monkeypatch.setattr(firewall, "ensure", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _guard_home():
     """Fail loudly if a test ever resolves ~ to somewhere other than the sandbox."""
     assert os.path.expanduser("~") == _HOME

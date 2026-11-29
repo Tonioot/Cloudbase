@@ -108,6 +108,14 @@ All public traffic enters through NGINX on the primary, which spreads requests o
 
 The apps and databases of a project reach each other (a setting of the project, on for new ones). Every app, worker and cron job gets `<NAME>_URL` for each web app and each database of its project, at an address that never changes: `http://app-3:20003`, `postgresql://…@db-1:40001/…`. The name points at the app's own server, where a firewall rule forwards the connection to wherever the target runs now, so a deploy, restart, scale or move needs no restart of whoever connects. Only containers on the project's network can use it; other projects can't. A variable an app sets itself wins. The variables are there while the app runs, not during its build, and a new app or database appears at the next start.
 
+### Builds in tenant mode
+
+With gVisor, a build runs in the sandbox too, not on the server's kernel: a builder (BuildKit) of its own per build, with a build cache of its own per app, held to the app's CPU and memory and the build time limit, and kept off private addresses like before. Of what it hands back only the image's parts are taken, checked, and loaded under the app's own name. Without gVisor on the server a build fails; it never runs unprotected. Expect a first build to be slower, as every app fetches its base images itself.
+
+### What tenant mode insists on
+
+Nothing starts on a server whose firewall cannot be set, or that cannot limit what a container writes (`tenant.require_disk_limit`, on; a node installed with `--gvisor` on an empty Docker gets the disk area that limits it). Databases start no connection to a private address, and those whose users are their administrator (Redis, Valkey, MongoDB) run in gVisor too. A build that takes more than 12 GB of disk, or leaves less than 2 GB free, is stopped.
+
 ### Node outages
 
 When a node goes offline, its instances are marked `node offline` and taken out of the load balancer; instances elsewhere keep serving. When it reconnects, surviving containers are reattached and missing ones are started again — without manual action.
